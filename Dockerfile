@@ -17,7 +17,9 @@ RUN .venv/bin/python -c "from faster_whisper.utils import download_model; downlo
 
 # --- Runtime stage: FFmpeg, the venv, the model and only the worker's code.
 FROM python:3.12-slim-trixie
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+# upgrade picks up Debian security fixes newer than the base image; rebuild regularly to keep getting them.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --no-create-home worker
 WORKDIR /app
 COPY --from=build /app/.venv .venv
