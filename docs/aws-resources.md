@@ -1,6 +1,6 @@
 # AWS resources
 
-The project's S3 bucket, SQS queues, Cognito user pool and planned database: what exists, how code should use them, and every setting with the reason for it. This is the single source of truth. If you change something in the console, update this file in the same PR.
+The project's S3 bucket, SQS queues, Cognito user pool and RDS job-summary database: what exists, how code should use them, and every setting with the reason for it. This is the single source of truth. If you change something in the console, update this file in the same PR.
 
 ## Quick info
 
@@ -11,7 +11,7 @@ The project's S3 bucket, SQS queues, Cognito user pool and planned database: wha
 | Bucket | `transcoding-titans-media-850870347029-us-east-1-an` |
 | Job queue | `https://sqs.us-east-1.amazonaws.com/850870347029/transcoding-titans-jobs` |
 | Dead-letter queue | `arn:aws:sqs:us-east-1:850870347029:transcoding-titans-jobs-dlq` |
-| RDS | Not created yet; planned PostgreSQL instance in `us-east-1` |
+| RDS | PostgreSQL instance `transcoding-titans-database` in `us-east-1`; endpoint, database name and DB user are environment configuration |
 | User pool | `us-east-1_ykiHRApQj` ("User pool - 5roma9"), app client `transcoding-titans-web` (`36eotca2knemj5q1sddj7suvhl`), login at `https://us-east-1ykihrapqj.auth.us-east-1.amazoncognito.com` |
 | Naming | Every resource starts with `transcoding-titans-`. IAM only allows that prefix. |
 | Tag | `Project = TranscodingTitans` on everything. The exact value is required to create EC2, RDS and Cognito resources. |
@@ -23,11 +23,41 @@ Check access and settings (read-only; prints a `WARNING` for anything that doesn
 ```bash
 AWS_PROFILE=my-profile S3_BUCKET=transcoding-titans-media-850870347029-us-east-1-an \
   SQS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/850870347029/transcoding-titans-jobs \
-  RDS_DB_INSTANCE_IDENTIFIER=transcoding-titans-postgres \
+  RDS_DB_INSTANCE_IDENTIFIER=transcoding-titans-database \
   uv run python scripts/check_aws.py
 ```
 
 The optional `RDS_DB_INSTANCE_IDENTIFIER` makes the check read the instance's status and security properties through the RDS API. It does not attempt a PostgreSQL login; that requires an application credential and a network path to the database. Keep the database private and allow port 5432 only from the API/worker security group when those workloads run in AWS.
+
+## RDS job request summaries
+
+RDS stores only the JSONB summary used for job history details: video name, selected transcode settings, and transcription choice. The API continues to store Cognito user/session records, upload records, and live job status in `local_data/app.sqlite3`. The Library API combines the RDS summary with the SQLite status and returns the existing response shape; no frontend changes are required for this storage split.
+
+Set these API environment values (see `.env.example`):
+
+| Variable | Example / source |
+|---|---|
+| `RDS_SUMMARY_HOST` | RDS endpoint address, without a port or URL scheme |
+| `RDS_SUMMARY_PORT` | `5432` |
+| `RDS_SUMMARY_DATABASE` | The PostgreSQL database name selected when the instance was created |
+| `RDS_SUMMARY_USERNAME` | Dedicated app database user, e.g. `transcoder_api` |
+| `RDS_SUMMARY_REGION` | `us-east-1` |
+| `RDS_SUMMARY_CA_BUNDLE` | Path to the official RDS PEM certificate bundle |
+
+The app uses short-lived IAM DB authentication tokens from boto3 and verifies TLS certificates and the endpoint hostname. Enable **Password and IAM database authentication** on the RDS instance. Create a dedicated database user with `rds_iam`, and create a `job_history` schema owned by that user:
+
+```sql
+CREATE USER transcoder_api;
+GRANT rds_iam TO transcoder_api;
+CREATE SCHEMA job_history AUTHORIZATION transcoder_api;
+GRANT CONNECT ON DATABASE <database_name> TO transcoder_api;
+```
+
+Replace `<database_name>` with the PostgreSQL database name configured in `RDS_SUMMARY_DATABASE` before running the grant.
+
+The app creates `job_history.job_request_summaries` on startup. The AWS identity running the API needs `rds-db:connect` only for the dedicated database user. Its resource ARN uses the RDS **resource ID** (not the friendly DB instance identifier): `arn:aws:rds-db:us-east-1:850870347029:dbuser:<db-resource-id>/transcoder_api`. The DB resource ID is shown in the instance's **Configuration** tab. The RDS security group should allow TCP 5432 only from the API's network/security group. Keep the database private; a developer laptop needs an approved VPN or other private route to connect. Never use the master database user in the app.
+
+The RDS check above reads instance properties through the AWS control plane. It does not test a SQL login or network path. Videos and outputs remain in `local_data/storage/` until S3 is connected to the app.
 
 In the console, switch to **US East (N. Virginia)**. Members don't have `s3:ListAllMyBuckets` or `sqs:ListQueues`, so lists may be empty or say "Access denied". Open resources by searching for their name.
 

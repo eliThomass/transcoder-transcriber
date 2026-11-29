@@ -11,6 +11,16 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", ROOT / "local_data"))
 DB_PATH = DATA_DIR / "app.sqlite3"
 STORAGE_DIR = DATA_DIR / "storage"  # stand-in for the S3 bucket; paths mirror S3 keys
 
+# Optional RDS store for request summaries only. Cognito and job state stay in SQLite.
+RDS_SUMMARY_HOST = os.environ.get("RDS_SUMMARY_HOST", "")
+RDS_SUMMARY_PORT = int(os.environ.get("RDS_SUMMARY_PORT", "5432"))
+RDS_SUMMARY_DATABASE = os.environ.get("RDS_SUMMARY_DATABASE", "")
+RDS_SUMMARY_USERNAME = os.environ.get("RDS_SUMMARY_USERNAME", "transcoder_api")
+RDS_SUMMARY_REGION = os.environ.get(
+    "RDS_SUMMARY_REGION", os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+)
+RDS_SUMMARY_CA_BUNDLE = os.environ.get("RDS_SUMMARY_CA_BUNDLE", "")
+
 API_PUBLIC_URL = os.environ.get("API_PUBLIC_URL", "http://localhost:8000")
 CORS_ORIGINS = os.environ.get("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
 

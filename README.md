@@ -9,7 +9,7 @@ Login uses Amazon Cognito; everything else (storage, encoding, transcription) st
 2. The API saves the upload, encodes it with FFmpeg, and transcribes it with faster-whisper.
 3. The **Library** tab lists your jobs (queued, processing, ready or failed) with buttons to download the encoded video, the transcript (JSON with the full text and timestamped segments) and subtitles (SRT).
 
-Uploaded videos, encoded outputs and transcripts are saved in `local_data/storage/`, and job info is in `local_data/app.sqlite3` (both gitignored).
+Uploaded videos, encoded outputs and transcripts are saved in `local_data/storage/`. Cognito session records, uploads and job processing status remain in local SQLite (`local_data/app.sqlite3`). When configured, RDS stores only the JSONB request summary used for a job's history details: the video name, selected transcode settings and transcription choice.
 
 You must log in to encode or see jobs, and each user only sees their own. Login happens on Cognito's pages, so the app never handles passwords; see [docs/aws-resources.md](docs/aws-resources.md).
 
@@ -39,6 +39,12 @@ Then open http://localhost:5173, click **Sign up** (you'll need an authenticator
 
 The first transcript downloads the Whisper model. The default `medium.en` is about 1.5 GB and slow on a CPU; for quicker local runs prefix the API command with `WHISPER_MODEL=base` (or `tiny`).
 
+### RDS job request summaries
+
+The RDS integration is separate from the SQLite database. Copy `.env.example` to `.env` and set `RDS_SUMMARY_HOST` to the endpoint from **RDS → Databases → transcoding-titans-database → Connectivity & security**. Set the summary database name, database user, region and CA bundle path as well. The API writes only `videoName`, selected `settings`, and `transcribe` into a JSONB summary row. The Library API reads those fields from RDS and combines them with job status from SQLite, so the frontend contract does not change.
+
+The RDS summary store uses IAM database authentication and verified TLS. Cognito users and sessions, upload records, and job status stay in SQLite. Configure a database role and AWS `rds-db:connect` permission for the API; keep the RDS security group private and allow PostgreSQL only from the API's network. See [docs/aws-resources.md](docs/aws-resources.md) for the RDS-only summary setup. `scripts/check_aws.py` checks RDS through the AWS control plane; it does not test a PostgreSQL login.
+
 ## AWS setup
 
 Login uses Cognito; S3 and SQS are configured for the migration. The read-only connectivity check can also inspect an RDS instance by identifier. Ask for an IAM user in the team account (`850870347029`) with the needed project permissions. Don't use root.
@@ -58,7 +64,7 @@ macOS / Linux:
 ```bash
 AWS_PROFILE=my-profile S3_BUCKET=transcoding-titans-media-850870347029-us-east-1-an \
   SQS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/850870347029/transcoding-titans-jobs \
-  RDS_DB_INSTANCE_IDENTIFIER=transcoding-titans-postgres \
+  RDS_DB_INSTANCE_IDENTIFIER=transcoding-titans-database \
   uv run python scripts/check_aws.py
 ```
 
@@ -91,6 +97,7 @@ api/
   main.py                  FastAPI app, CORS, /health
   auth.py                  Cognito login (/auth/*), session cookies, current_user
   jobs.py                  upload, job, list and download routes; runs jobs one at a time on a background thread
+  rds_job_summaries.py     optional RDS JSONB summaries used for Library history metadata
   db.py                    SQLite tables for users, sessions, uploads and jobs
   schemas.py               request/response models (mirror frontend/src/api/types.ts)
   config.py                settings, overridable with env vars

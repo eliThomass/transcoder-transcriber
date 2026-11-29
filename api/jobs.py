@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from starlette.datastructures import UploadFile
 
-from api import db
+from api import db, rds_job_summaries
 from api.auth import CurrentUser
 from api.config import API_PUBLIC_URL, MAX_UPLOAD_BYTES, RETENTION_DAYS, STORAGE_DIR
 from api.schemas import CreateJobRequest, CreateUploadRequest, DownloadLink, Job, TranscodeSettings, UploadTicket
@@ -36,10 +36,14 @@ DownloadFile = Literal["video", "transcript", "srt"]
 
 
 # Converts a jobs table row into the API's Job response.
-def _job_from_row(row: sqlite3.Row) -> Job:
+def _job_from_row(row: sqlite3.Row, summary: dict | None = None) -> Job:
+    settings = summary.get("settings") if summary else None
     return Job(
-        id=row["id"], status=row["status"], file_name=row["file_name"],
-        settings=TranscodeSettings.model_validate_json(row["settings"]), transcribe=bool(row["transcribe"]),
+        id=row["id"], status=row["status"],
+        file_name=summary.get("videoName", row["file_name"]) if summary else row["file_name"],
+        settings=(TranscodeSettings.model_validate(settings) if settings else
+                  TranscodeSettings.model_validate_json(row["settings"])),
+        transcribe=summary.get("transcribe", bool(row["transcribe"])) if summary else bool(row["transcribe"]),
         created_at=row["created_at"], updated_at=row["updated_at"], expires_at=row["expires_at"],
         output_size_bytes=row["output_size_bytes"], has_transcript=row["transcript_key"] is not None,
         error=row["error"],
@@ -183,6 +187,22 @@ def create_job(body: CreateJobRequest, conn: Db, user: CurrentUser) -> Job:
             )
     except sqlite3.IntegrityError:
         raise HTTPException(409, "This upload already has a job.")
+    try:
+        rds_job_summaries.save_summary(
+            job_id=job_id,
+            user_id=user["id"],
+            requested_at=db.to_db(now),
+            summary={
+                "videoName": upload["file_name"],
+                "settings": body.settings.model_dump(by_alias=True),
+                "transcribe": body.transcribe,
+            },
+        )
+    except Exception as exc:
+        log.exception("could not save job request summary to RDS for job %s", job_id)
+        with conn:
+            conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+        raise HTTPException(503, "Job history is temporarily unavailable. Try again.") from exc
     _executor.submit(process_job, job_id)
     return _job_from_row(_job_row(conn, job_id))
 
@@ -191,7 +211,12 @@ def create_job(body: CreateJobRequest, conn: Db, user: CurrentUser) -> Job:
 @router.get("/jobs")
 def list_jobs(conn: Db, user: CurrentUser) -> list[Job]:
     rows = conn.execute("SELECT * FROM jobs WHERE user_id = ? ORDER BY created_at DESC", (user["id"],))
-    return [_job_from_row(row) for row in rows]
+    try:
+        summaries = rds_job_summaries.list_summaries_for_user(user["id"])
+    except Exception as exc:
+        log.exception("could not read job request summaries from RDS for user %s", user["id"])
+        raise HTTPException(503, "Job history is temporarily unavailable. Try again.") from exc
+    return [_job_from_row(row, summaries.get(row["id"])) for row in rows]
 
 
 # A download link for one of the user's jobs. On AWS this returns a short-lived presigned S3 GET URL instead.

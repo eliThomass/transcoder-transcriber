@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from api import auth, db, jobs
+from api import auth, db, jobs, rds_job_summaries
 from api.config import CORS_ORIGINS
 from api.schemas import HealthResponse
 
@@ -12,6 +12,7 @@ from api.schemas import HealthResponse
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
+    rds_job_summaries.init_db()
     yield
 
 
