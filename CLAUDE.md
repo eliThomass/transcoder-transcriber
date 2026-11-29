@@ -8,9 +8,9 @@ A web app for cloud video transcoding and transcription, built as a group projec
 
 **This is a cloud security course.** Security choices (IAM, least privilege, private buckets, input handling) are part of what is graded, not an afterthought. When you add AWS or upload code, prefer the secure option and say why.
 
-## Current state (Cognito, S3 and SQS with a local worker process; EC2 and RDS not wired yet)
+## Current state (Cognito, S3 and SQS with a local worker process; EC2 workers next)
 
-Cognito login, S3 for files and SQS for jobs: the browser uploads straight to S3 with a presigned POST, `POST /jobs` puts a `WorkerJobMessage` on the job queue, a separate worker process (`worker/main.py`, run locally for now) encodes and transcribes and writes the results to S3, then reports back on a results queue that the API applies. Downloads are presigned GET links. Job and user data are still in local SQLite; the RDS Postgres instance `transcoding-titans-database` exists but isn't used yet. AWS resources (bucket, queues, user pool), team IAM limits and their settings are in `docs/aws-resources.md`. A fuller version (auth, signed URLs, SQS-style queue and separate worker process, tests) is saved on the `feat/full-local-backend` branch. Check the code before assuming a piece exists.
+Cognito login, S3 for files and SQS for jobs: the browser uploads straight to S3 with a presigned POST, `POST /jobs` puts a `WorkerJobMessage` on the job queue, a separate worker process (`worker/main.py`, run locally for now) encodes and transcribes and writes the results to S3, then reports back on a results queue that the API applies. Downloads are presigned GET links. Job and user data stay in the API's local SQLite (RDS was cut on 2026-11-29: the API runs on developers' laptops, and only the workers move to EC2). AWS resources (bucket, queues, user pool), team IAM limits and their settings are in `docs/aws-resources.md`. A fuller version (auth, signed URLs, SQS-style queue and separate worker process, tests) is saved on the `feat/full-local-backend` branch. Check the code before assuming a piece exists.
 
 - `api/`: FastAPI app. Every route except `/health` and the login redirects needs a session, and users only see their own uploads and jobs (other users' jobs return 404).
   - `auth.py`: Cognito managed login as a confidential OAuth client (code flow + PKCE, `state`, `nonce`, client secret). `/auth/callback` verifies the ID token (JWKS signature, `iss`, `aud`, `exp`, `token_use`, `nonce`, `email_verified`), then creates a server-side session: random ID in an httpOnly, Secure, `SameSite=Lax` cookie, only its SHA-256 stored, 8 h expiry. Cognito tokens are discarded. `current_user` / `CurrentUser` is the dependency routes use.
@@ -146,7 +146,7 @@ Example SQS job message:
 { "jobId": "abc123", "inputKey": "uploads/video123.mp4", "outputs": ["1080p", "720p", "480p"] }
 ```
 
-Job and user metadata will move to RDS PostgreSQL (`transcoding-titans-database`); only the API connects to it.
+Job and user metadata stay in SQLite on the machine running the API (decided 2026-11-29; RDS was cut). Only the EC2 workers run on AWS compute, and they never touch the database.
 
 ### AWS conventions and security rules
 
@@ -182,6 +182,5 @@ Ask rather than assume on these:
 
 - Which input containers are accepted: MP4 only, or MKV, MOV and others?
 - How vertical and odd-aspect videos should be handled in renditions.
-- Where job and user metadata live once the API and workers are on AWS (SQLite is local-only). The team IAM policy already allows RDS. Never store user logins in S3: authentication is decided (**Cognito**, managed login).
 - Whether workers are always-on EC2, auto-scaled on queue depth, or launched per job by the API.
 - Optional features: thumbnails (first frame, random frame, or preview clip) and output format conversion.
