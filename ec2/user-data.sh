@@ -29,6 +29,8 @@ aws ecr get-login-password --region "$AWS_REGION" \
     | docker login --username AWS --password-stdin "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
 docker pull "$IMAGE_URI"
+# The image is local now, so drop the ECR login token instead of leaving it in /root/.docker/config.json.
+docker logout "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
 # Replace a prior container if this script is deliberately rerun.
 docker rm --force "$CONTAINER_NAME" >/dev/null 2>&1 || true

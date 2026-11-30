@@ -43,6 +43,7 @@ In the console, switch to **US East (N. Virginia)**. Members don't have `s3:List
   - Report `started` and the result on the results queue, then delete the job message. Malformed job messages are left alone so they land in the DLQ.
   - **No database access.** Workers handle untrusted video, so they only get S3 and SQS. The API applies their reports, only moves jobs forward, and rejects result keys outside the job's `outputs/<userId>/<jobId>/` folder.
 - **Retention** is handled by the lifecycle rules. Don't write cleanup code.
+- **Per-user limits** (`api/config.py`): at most `MAX_ACTIVE_JOBS` (3) queued or processing and `MAX_UPLOADS_PER_DAY` (20) per user, checked atomically, answered with 429. One account can't flood the queue or run up S3 and EC2 costs.
 - **Auth:** users sign in on Cognito's managed login page; our login form never sees a password. The API owns the whole OAuth flow (see [Cognito user pool](#cognito-user-pool)). Every endpoint gets the user from the session, and a job's owner is the user's Cognito `sub`.
 
 ## S3 bucket
@@ -108,14 +109,159 @@ Both are **standard** queues with SSE-SQS encryption, 20 s long polling, no deli
 | Retention | 1 day | 14 days | Jobs are stale once their upload expires. The DLQ must outlast the source queue, because message age counts from the original send. |
 | Dead-letter queue | DLQ after **3** receives | n/a | Stop retrying a job that keeps failing. |
 | Redrive allow policy | n/a | Only `transcoding-titans-jobs` | Other queues can't use our DLQ. |
-| Access policy | Owner account + deny non-TLS | Same | Each user or role still needs its own IAM permission; no other account gets access. |
+| Access policy | Owner account + deny non-TLS + **who may send and receive** (below) | Owner account + deny non-TLS | Each user or role still needs its own IAM permission; no other account gets access. |
 
-**`transcoding-titans-results`** (workers → API) is also standard, SSE-SQS, 20 s long polling and the same access policy. Visibility timeout **60 s** (the API applies a report in milliseconds), retention **4 days** (reports wait out an API outage over a weekend), **no DLQ** (the API drops malformed reports itself; a failed database write is retried).
+**`transcoding-titans-results`** (workers → API) is also standard, SSE-SQS, 20 s long polling and its own access policy (below). Visibility timeout **60 s** (the API applies a report in milliseconds), retention **4 days** (reports wait out an API outage over a weekend), **no DLQ** (the API drops malformed reports itself; a failed database write is retried).
 
-Optional: a CloudWatch alarm on the DLQ when `ApproximateNumberOfMessagesVisible >= 1`.
+**Who may send and receive** (added 2026-11-30). Deny statements in the two queues' access policies, on top of IAM. "People" means our IAM users (the API runs as each developer's login) and root:
+
+| Queue | Send | Receive / delete |
+|---|---|---|
+| `transcoding-titans-jobs` | People only | Worker role and people |
+| `transcoding-titans-results` | Worker role and people | People only |
+
+So a compromised worker can't create jobs (making other workers do its work) or read and delete reports (hiding results), and no other role in the account can touch either message flow. People can still run a local worker for testing. The worker role's ARN must match exactly: `arn:aws:iam::850870347029:role/transcoding-titans-ec2-worker-role`.
 
 <details>
-<summary>Queue access policy JSON (replace <code>QUEUE_NAME</code>)</summary>
+<summary>Job queue access policy JSON</summary>
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "OwnerAccount",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "850870347029"
+      },
+      "Action": "sqs:*",
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-jobs"
+    },
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "sqs:*",
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-jobs",
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    },
+    {
+      "Sid": "OnlyPeopleSendJobs",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "sqs:SendMessage",
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-jobs",
+      "Condition": {
+        "ArnNotLike": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::850870347029:user/*",
+            "arn:aws:iam::850870347029:root"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "OnlyWorkersAndPeopleTakeJobs",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:ChangeMessageVisibility"
+      ],
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-jobs",
+      "Condition": {
+        "ArnNotLike": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::850870347029:user/*",
+            "arn:aws:iam::850870347029:root",
+            "arn:aws:iam::850870347029:role/transcoding-titans-ec2-worker-role"
+          ]
+        }
+      }
+    }
+  ]
+}
+```
+
+</details>
+
+<details>
+<summary>Results queue access policy JSON</summary>
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "OwnerAccount",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "850870347029"
+      },
+      "Action": "sqs:*",
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-results"
+    },
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "sqs:*",
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-results",
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    },
+    {
+      "Sid": "OnlyWorkersAndPeopleSendReports",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "sqs:SendMessage",
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-results",
+      "Condition": {
+        "ArnNotLike": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::850870347029:user/*",
+            "arn:aws:iam::850870347029:root",
+            "arn:aws:iam::850870347029:role/transcoding-titans-ec2-worker-role"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "OnlyPeopleReadReports",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:ChangeMessageVisibility"
+      ],
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-results",
+      "Condition": {
+        "ArnNotLike": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::850870347029:user/*",
+            "arn:aws:iam::850870347029:root"
+          ]
+        }
+      }
+    }
+  ]
+}
+```
+
+</details>
+
+<details>
+<summary>DLQ access policy JSON</summary>
 
 ```json
 {
@@ -126,14 +272,14 @@ Optional: a CloudWatch alarm on the DLQ when `ApproximateNumberOfMessagesVisible
       "Effect": "Allow",
       "Principal": { "AWS": "850870347029" },
       "Action": "sqs:*",
-      "Resource": "arn:aws:sqs:us-east-1:850870347029:QUEUE_NAME"
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-jobs-dlq"
     },
     {
       "Sid": "DenyInsecureTransport",
       "Effect": "Deny",
       "Principal": "*",
       "Action": "sqs:*",
-      "Resource": "arn:aws:sqs:us-east-1:850870347029:QUEUE_NAME",
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-jobs-dlq",
       "Condition": { "Bool": { "aws:SecureTransport": "false" } }
     }
   ]
@@ -203,7 +349,30 @@ sudo docker logs --tail 50 transcoding-titans-worker
 **Open items:**
 - The instance has no `Name` or `Project` tag. Add `Project = TranscodingTitans` and `Name = transcoding-titans-worker` to the launch template's resource tags.
 - Members can't read IAM roles or Session Manager status, so the role's policies haven't been checked against [App IAM roles](#app-iam-roles). The working job shows S3 and SQS access is in place.
-- Optional: `docker logout` after `docker pull` in the user data, so the ECR login token isn't left in `/root/.docker/config.json`.
+- The user data now logs out of ECR after pulling, so the token isn't left on disk. Running instances keep the old setup until relaunched from a new template version.
+
+## Monitoring
+
+**Stuck jobs (in place):** if a job never finishes (for example it went to the DLQ), `GET /jobs` marks it failed once it's older than `STALE_JOB_HOURS` (12 h). The longest allowed video is 2 hours, so a real job is always done by then.
+
+**Planned, not set up yet** (waiting on root for the role's logs permission): send worker logs to CloudWatch Logs with Docker's `awslogs` driver, so logs survive the instance and can be searched and alarmed on. In `ec2/user-data.sh`, replace the three `json-file` log lines with `--log-driver awslogs --log-opt awslogs-region="$AWS_REGION" --log-opt awslogs-group=transcoding-titans-worker --log-opt awslogs-create-group=false --log-opt mode=non-blocking`.
+
+| Setting | Value | Why |
+|---|---|---|
+| Log group | `transcoding-titans-worker`, created in the console | The user data doesn't create it (`awslogs-create-group=false`), so the role needs no create permission. |
+| Retention | 30 days | Logs don't pile up forever. |
+| Tag | `Project = TranscodingTitans` | |
+| Worker role | `logs:CreateLogStream` and `logs:PutLogEvents` on this group only (in the worker policy below) | |
+
+**Order matters:** create the log group and add the role's logs permissions **before** launching from the new template. If Docker can't write to the group, the container won't start.
+
+**Alarms (planned)** (CloudWatch → Alarms; members can create these, but email needs SNS, which only root can allow; the third needs the log group):
+
+| Alarm | Metric | Threshold | Catches |
+|---|---|---|---|
+| `transcoding-titans-dlq-not-empty` | SQS `ApproximateNumberOfMessagesVisible`, queue `transcoding-titans-jobs-dlq` | ≥ 1 for 1 period of 5 min | Jobs that crashed a worker 3 times, or malformed or forged job messages |
+| `transcoding-titans-jobs-waiting` | SQS `ApproximateAgeOfOldestMessage`, queue `transcoding-titans-jobs` | ≥ 1800 s for 1 period of 5 min | The worker is down or stuck (jobs waiting over 30 min) |
+| `transcoding-titans-worker-errors` | Metric filter on the log group: pattern `ERROR`, metric `WorkerErrors` in namespace `TranscodingTitans` | ≥ 1 for 1 period of 5 min | Worker exceptions (`log.exception`), e.g. permission or S3 errors |
 
 ## Cognito user pool
 
@@ -302,7 +471,9 @@ Least-privilege policies. **The worker role exists** (created by a teammate for 
       "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility"],
       "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-jobs" },
     { "Sid": "SendReports", "Effect": "Allow", "Action": "sqs:SendMessage",
-      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-results" }
+      "Resource": "arn:aws:sqs:us-east-1:850870347029:transcoding-titans-results" },
+    { "Sid": "WriteLogsPlanned", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+      "Resource": "arn:aws:logs:us-east-1:850870347029:log-group:transcoding-titans-worker:*" }
   ]
 }
 ```
