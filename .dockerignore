@@ -1,0 +1,7 @@
+# Allow-list so the worker only only has what it needs, other items 
+# don't end up in the build context. 
+*
+!pyproject.toml
+!uv.lock
+!api/schemas.py
+!worker/*.py

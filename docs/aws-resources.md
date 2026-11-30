@@ -12,6 +12,7 @@ The project's S3 bucket, SQS queues and Cognito user pool: what exists, how code
 | Job queue | `https://sqs.us-east-1.amazonaws.com/850870347029/transcoding-titans-jobs` |
 | Dead-letter queue | `arn:aws:sqs:us-east-1:850870347029:transcoding-titans-jobs-dlq` |
 | Results queue | `https://sqs.us-east-1.amazonaws.com/850870347029/transcoding-titans-results` (workers → API) |
+| Worker image | `850870347029.dkr.ecr.us-east-1.amazonaws.com/transcoding-titans-worker` (ECR, tag = git commit) |
 | User pool | `us-east-1_ykiHRApQj` ("User pool - 5roma9"), app client `transcoding-titans-web` (`36eotca2knemj5q1sddj7suvhl`), login at `https://us-east-1ykihrapqj.auth.us-east-1.amazoncognito.com` |
 | Naming | Every resource starts with `transcoding-titans-`. IAM only allows that prefix. |
 | Tag | `Project = TranscodingTitans` on everything. The exact value is required to create EC2, RDS and Cognito resources. |
@@ -141,6 +142,33 @@ Optional: a CloudWatch alarm on the DLQ when `ApproximateNumberOfMessagesVisible
 </details>
 
 To recreate a queue in the console: create the DLQ first, then the job queue pointing at it, then edit the DLQ to set its redrive allow policy.
+
+## ECR repository
+
+`transcoding-titans-worker` holds the worker's Docker image (`Dockerfile` at the repo root). Created 2026-11-29 in the console.
+
+| Setting | Value | Why |
+|---|---|---|
+| Visibility | Private, no repository policy | Only IAM users and roles in our account can pull. |
+| Tag mutability | Immutable, no exclusions | A pushed tag can never be swapped for a different image. |
+| Encryption | AES-256 | Free. Can't be changed after creation. |
+| Scan on push | On (basic scanning) | Every image is checked for known CVEs. Members can't read the registry-wide setting; check results on the image. |
+| Lifecycle | Untagged images expire after 1 day; keep only the last 5 | Keeps storage costs low. |
+| Tag | `Project = TranscodingTitans` | Added after creation (the create page has no tags field). |
+
+**The image:** the locked dependencies from `uv.lock`, FFmpeg, the Whisper model baked in (`HF_HUB_OFFLINE=1`, so nothing downloads at runtime), and only the worker's code plus `api/schemas.py`. It runs as a non-root user and can't modify its own code. `.dockerignore` is an allow-list, so `.env` can never get into it. Run it with `--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges`.
+
+**Push** (commit first: the tag is the commit hash, and tags can't be reused). `--provenance=false` pushes one tagged image instead of an index plus untagged parts that the untagged rule could expire:
+
+```bash
+aws ecr get-login-password --profile my-profile --region us-east-1 | docker login --username AWS --password-stdin 850870347029.dkr.ecr.us-east-1.amazonaws.com
+docker build --platform linux/arm64 --provenance=false -t 850870347029.dkr.ecr.us-east-1.amazonaws.com/transcoding-titans-worker:$(git rev-parse --short HEAD) .
+docker push 850870347029.dkr.ecr.us-east-1.amazonaws.com/transcoding-titans-worker:$(git rev-parse --short HEAD)
+```
+
+**Scan results** (first image, `dffefd0`, 2026-11-29): 1 critical, 14 high, 24 medium, 2 low, all in Debian system libraries that FFmpeg depends on (`tiff`, `libxml2`, `cjson`, `expat`), none in our code or Python packages. Debian had no fix for the flagged ones yet, so a rebuild doesn't clear them. Accepted for now because they're hard to reach: the worker only lets FFmpeg read local MP4 files (`-f mp4 -protocol_whitelist file`), so the XML and TIFF parsers never see user input, and the container is non-root, read-only and capability-free, with an IAM role limited to S3 and SQS. The `Dockerfile` runs `apt-get upgrade`, so rebuilding picks up fixes as Debian releases them.
+
+arm64 because the workers run on Graviton instances (cheaper than x86). Add `--build-arg WHISPER_MODEL=small.en` for a smaller, faster image; the default is `medium.en`.
 
 ## Cognito user pool
 
