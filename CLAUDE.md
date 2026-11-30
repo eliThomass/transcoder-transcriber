@@ -8,9 +8,9 @@ A web app for cloud video transcoding and transcription, built as a group projec
 
 **This is a cloud security course.** Security choices (IAM, least privilege, private buckets, input handling) are part of what is graded, not an afterthought. When you add AWS or upload code, prefer the secure option and say why.
 
-## Current state (Cognito, S3 and SQS with a local worker process; EC2 workers next)
+## Current state (Cognito, S3, SQS, and the worker on EC2; API and frontend run locally)
 
-Cognito login, S3 for files and SQS for jobs: the browser uploads straight to S3 with a presigned POST, `POST /jobs` puts a `WorkerJobMessage` on the job queue, a separate worker process (`worker/main.py`, run locally for now) encodes and transcribes and writes the results to S3, then reports back on a results queue that the API applies. Downloads are presigned GET links. Job and user data stay in the API's local SQLite (RDS was cut on 2026-11-29: the API runs on developers' laptops, and only the workers move to EC2). AWS resources (bucket, queues, user pool), team IAM limits and their settings are in `docs/aws-resources.md`. A fuller version (auth, signed URLs, SQS-style queue and separate worker process, tests) is saved on the `feat/full-local-backend` branch. Check the code before assuming a piece exists.
+Cognito login, S3 for files and SQS for jobs: the browser uploads straight to S3 with a presigned POST, `POST /jobs` puts a `WorkerJobMessage` on the job queue, the worker (`worker/main.py`, a Docker image in ECR running on one EC2 instance) encodes and transcribes and writes the results to S3, then reports back on a results queue that the API applies. Downloads are presigned GET links. Job and user data stay in the API's local SQLite (RDS was cut on 2026-11-29: the API runs on developers' laptops, and only the workers move to EC2). AWS resources (bucket, queues, user pool), team IAM limits and their settings are in `docs/aws-resources.md`. A fuller version (auth, signed URLs, SQS-style queue and separate worker process, tests) is saved on the `feat/full-local-backend` branch. Check the code before assuming a piece exists.
 
 - `api/`: FastAPI app. Every route except `/health` and the login redirects needs a session, and users only see their own uploads and jobs (other users' jobs return 404).
   - `auth.py`: Cognito managed login as a confidential OAuth client (code flow + PKCE, `state`, `nonce`, client secret). `/auth/callback` verifies the ID token (JWKS signature, `iss`, `aud`, `exp`, `token_use`, `nonce`, `email_verified`), then creates a server-side session: random ID in an httpOnly, Secure, `SameSite=Lax` cookie, only its SHA-256 stored, 8 h expiry. Cognito tokens are discarded. `current_user` / `CurrentUser` is the dependency routes use.
@@ -22,9 +22,10 @@ Cognito login, S3 for files and SQS for jobs: the browser uploads straight to S3
   - `jobs.py`: `POST /uploads` (presigned POST), `POST /jobs` (409 until the object is in S3; enqueues the job, and deletes it again with a 503 if SQS fails), `GET /jobs` and `GET /jobs/{id}/download?file=video|transcript|srt` (presigned GET after the ownership, `ready`, `expiresAt` and object-exists checks).
   - S3 keys: `uploads/<userId>/<uploadId>.mp4`, `outputs/<userId>/<jobId>/video_<res>.mp4`, `…/video_<res>_transcript.json` and `.srt`. Lifecycle rules delete uploads after 1 day and outputs after 7. The DB stores only the JSON key; the SRT path is derived from it.
 - `worker/`: the worker process plus teammates' scripts. Keep the scripts' names and signatures; teammates own them.
-  - `main.py`: `uv run python -m worker.main`. Long-polls the job queue one job at a time, validates the message (`WorkerJobMessage`), reports `started`, downloads the upload to a temp dir, runs `probeVideo`, `runFfmpeg` and `run_faster_whisper`, uploads the results, reports the result, then deletes the message. A heartbeat thread extends the message's visibility every 10 min. Errors become a `failed` report with a code (`invalid_input` / `encode_failed`); only a crash leaves the message for redelivery. Malformed messages are left for the DLQ. Bucket and queue URLs come from env vars (root `.env` locally). It maps setting keys to FFmpeg values (`HEIGHTS`, `VIDEO_ENCODERS`, ...) and never touches the database. It imports only `api.schemas` from the API.
+  - `main.py`: `uv run python -m worker.main`. Long-polls the job queue one job at a time, validates the message (`WorkerJobMessage`), reports `started`, downloads the upload to a temp dir, runs `probeVideo`, `runFfmpeg` and `run_faster_whisper`, uploads the results, reports the result, then deletes the message. A heartbeat thread extends the message's visibility every 10 min. Errors become a `failed` report with a code (`invalid_input` / `encode_failed`); only a crash leaves the message for redelivery. Malformed messages are left for the DLQ. Bucket and queue URLs come from env vars (root `.env` when run locally; `ec2/user-data.sh` on EC2). It maps setting keys to FFmpeg values (`HEIGHTS`, `VIDEO_ENCODERS`, ...) and never touches the database. It imports only `api.schemas` from the API.
   - `Ffmpeg_script.py` (Grmnca): `runFfmpeg(...)` takes raw FFmpeg values; `outputFile=None` falls back to the `videos_un/` → `videos_pro/` test folders. Also `probeVideo()` (ffprobe check: duration, frame size, audio). The command forces `-f mp4 -protocol_whitelist file`, caps output with `-t`, and strips metadata. The test call at the bottom runs only under `__main__`.
   - `faster_whisper_script.py` (Brian): `run_faster_whisper(video)` writes `<video>_transcript.json` (full text, timestamped segments, word count, speech rate) and `<video>_transcript.srt` (subtitles), and returns `(json_path, srt_path)`; both are `None` if there's no audio. `transcribe()` returns a one-shot generator, so it's turned into a list before both writers use it. The model (`WHISPER_MODEL`, default `medium.en`) is loaded once.
+  - `Dockerfile` (repo root) builds the worker image: locked deps, FFmpeg, the Whisper model baked in (`HF_HUB_OFFLINE=1`), non-root, only the worker code plus `api/schemas.py` (`.dockerignore` is an allow-list). `ec2/user-data.sh` is the launch template's boot script: installs Docker, logs in to ECR with the instance role, and runs a pinned image tag read-only with no capabilities. Settings and deploy steps are in `docs/aws-resources.md`.
   - `converter.py`: an unfinished JSON → SRT converter, now superseded by `create_srt()` in `faster_whisper_script.py`. `videos_un/`, `videos_pro/` and `worker/*.mp4` are teammates' committed test files.
 - Not implemented yet: `GET /jobs/{id}`, `DELETE /jobs/{id}`, expiry cleanup and tests.
 - `frontend/`: React 19 + Vite + TypeScript. `App.tsx` renders a top bar (`components/TopBar.tsx`) with **Encode** and **Library** tabs and Log in / Sign up buttons, which navigate to the API's `/auth/login` / `/auth/signup` (Cognito's pages; the app never shows a password field). Tabs use the URL hash (`#/encode`, `#/library`; see `config/navigation.ts`), not a router library. The logged-in `user` state lives in `App.tsx`.
@@ -86,7 +87,7 @@ The encode flow:
 
 1. `POST /uploads` returns a presigned S3 POST, whose policy enforces the size limit and the `video/mp4` content type.
 2. The browser uploads the file straight to S3.
-3. `POST /jobs` validates the settings (Literal types), records the job, and enqueues a `WorkerJobMessage` on SQS. If needed, it also launches or scales EC2 workers.
+3. `POST /jobs` validates the settings (Literal types), records the job, and enqueues a `WorkerJobMessage` on SQS. For now one always-on EC2 worker picks it up; scaling isn't built.
 
 **Workers are only ever started as a side effect of `POST /jobs`.** There is no public "start worker" endpoint, so users never control infrastructure directly.
 
@@ -103,12 +104,12 @@ Python backend (run from the repo root; uses **uv**):
 ```bash
 uv sync                                   # install deps into .venv
 uv run uvicorn api.main:app --reload --reload-dir api   # dev server at http://localhost:8000
-WHISPER_MODEL=base uv run python -m worker.main          # worker (restart after code changes)
+WHISPER_MODEL=base uv run python -m worker.main          # local worker, only to test worker changes (competes with EC2)
 uv add <pkg>                              # add a dependency (updates pyproject.toml + uv.lock)
 uv export --format requirements-txt > requirements.txt   # regenerate after dep changes
 ```
 
-`--reload-dir api` keeps reloads to our code (`fastapi dev` also watches `.venv/`). Jobs run in the worker, so API restarts no longer interrupt them. Both need a current `aws login`. `WHISPER_MODEL=base` makes local transcription faster (the default `medium.en` is ~1.5 GB and slow on CPU).
+`--reload-dir api` keeps reloads to our code (`fastapi dev` also watches `.venv/`). Jobs run on the EC2 worker, so API restarts don't interrupt them. The API (and a local worker) need a current `aws login`. `WHISPER_MODEL=base` makes local transcription faster (the default `medium.en` is ~1.5 GB and slow on CPU).
 
 `requirements.txt` is generated by `uv export`. Do not edit it by hand. Regenerate it whenever `pyproject.toml` changes so that pip users stay in sync.
 
@@ -182,5 +183,5 @@ Ask rather than assume on these:
 
 - Which input containers are accepted: MP4 only, or MKV, MOV and others?
 - How vertical and odd-aspect videos should be handled in renditions.
-- Whether workers are always-on EC2, auto-scaled on queue depth, or launched per job by the API.
+- Whether to scale workers on queue depth (an Auto Scaling group) or keep the single always-on instance.
 - Optional features: thumbnails (first frame, random frame, or preview clip) and output format conversion.

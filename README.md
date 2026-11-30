@@ -3,7 +3,7 @@ A cloud transcoder for videos that features transcribing capabilities. Built for
 
 ## What works now
 
-Login uses Amazon Cognito, files are stored in S3, and jobs go through SQS to a separate worker process (run locally for now; EC2 next).
+Login uses Amazon Cognito, files are stored in S3, and jobs go through SQS to a worker that runs in Docker on an EC2 instance. The API and frontend run on your laptop.
 
 1. On the **Encode** tab, pick an MP4, choose settings, and optionally ask for a transcript.
 2. The browser uploads the video straight to S3, and the API puts a job on SQS. A worker picks it up, encodes it with FFmpeg, transcribes it with faster-whisper, saves the results to S3, and reports back to the API on a results queue.
@@ -26,13 +26,7 @@ aws login --profile my-profile   # S3 and SQS need a current AWS login (see AWS 
 uv run uvicorn api.main:app --reload --reload-dir api
 ```
 
-Terminal 2, from the project root (the worker; restart it after changing worker code):
-
-```bash
-WHISPER_MODEL=base uv run python -m worker.main
-```
-
-Terminal 3:
+Terminal 2:
 
 ```bash
 cd frontend
@@ -42,7 +36,17 @@ npm run dev     # http://localhost:5173
 
 Then open http://localhost:5173, click **Sign up** (you'll need an authenticator app for MFA), encode a video, and find it in the Library. The Library checks every 5 seconds while a job is running, so the download buttons appear on their own.
 
-The first transcript downloads the Whisper model. The default `medium.en` is about 1.5 GB and slow on a CPU; `WHISPER_MODEL=base` (or `tiny`) on the worker command keeps local runs quick.
+Jobs are processed by the EC2 worker, so you don't run a worker yourself.
+
+### Working on the worker
+
+To test worker changes before they're deployed, run it locally from the project root. Only do this while testing: a local worker competes with the EC2 worker for jobs, so either one may pick up yours.
+
+```bash
+WHISPER_MODEL=base uv run python -m worker.main
+```
+
+The first transcript downloads the Whisper model. The default `medium.en` is about 1.5 GB and slow on a CPU; `base` (or `tiny`) keeps local runs quick. To deploy a change, build and push a new image and point the EC2 worker at it (see [docs/aws-resources.md](docs/aws-resources.md#ec2-worker)).
 
 ## AWS setup
 
@@ -103,6 +107,8 @@ worker/
   Ffmpeg_script.py         runFfmpeg() encodes a video; probeVideo() checks an upload first
   faster_whisper_script.py run_faster_whisper() writes a JSON transcript and SRT subtitles
   converter.py             old JSON -> SRT converter (superseded)
+Dockerfile                 the worker's image (pushed to ECR)
+ec2/user-data.sh           EC2 boot script: installs Docker, pulls the image, runs the worker
 ```
 
 The worker maps the setting keys (e.g. `'720p'`, `'h264'`) to FFmpeg values from its own whitelist before calling the scripts. It never touches the database; only the API does.
