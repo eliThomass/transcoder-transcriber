@@ -1,6 +1,6 @@
 # AWS resources
 
-The project's S3 bucket, SQS queues and Cognito user pool: what exists, how code should use them, and every setting with the reason for it. This is the single source of truth. If you change something in the console, update this file in the same PR.
+The project's S3 bucket, SQS queues, ECR repository, EC2 worker and Cognito user pool: what exists, how code should use them, and every setting with the reason for it. This is the single source of truth. If you change something in the console, update this file in the same PR.
 
 ## Quick info
 
@@ -13,6 +13,7 @@ The project's S3 bucket, SQS queues and Cognito user pool: what exists, how code
 | Dead-letter queue | `arn:aws:sqs:us-east-1:850870347029:transcoding-titans-jobs-dlq` |
 | Results queue | `https://sqs.us-east-1.amazonaws.com/850870347029/transcoding-titans-results` (workers → API) |
 | Worker image | `850870347029.dkr.ecr.us-east-1.amazonaws.com/transcoding-titans-worker` (ECR, tag = git commit) |
+| Worker instance | `i-0c27fd1326d1b9c2b` (`t4g.large`), from launch template `transcoding-titans-worker-template`. Shell access through Session Manager only. |
 | User pool | `us-east-1_ykiHRApQj` ("User pool - 5roma9"), app client `transcoding-titans-web` (`36eotca2knemj5q1sddj7suvhl`), login at `https://us-east-1ykihrapqj.auth.us-east-1.amazoncognito.com` |
 | Naming | Every resource starts with `transcoding-titans-`. IAM only allows that prefix. |
 | Tag | `Project = TranscodingTitans` on everything. The exact value is required to create EC2, RDS and Cognito resources. |
@@ -170,6 +171,40 @@ docker push 850870347029.dkr.ecr.us-east-1.amazonaws.com/transcoding-titans-work
 
 arm64 because the workers run on Graviton instances (cheaper than x86). Add `--build-arg WHISPER_MODEL=small.en` for a smaller, faster image; the default is `medium.en`.
 
+## EC2 worker
+
+One always-on instance runs the worker container. It has no inbound access at all: it only makes outbound HTTPS calls to SQS, S3 and ECR. Launched 2026-11-30 from the launch template `transcoding-titans-worker-template`, whose user data is `ec2/user-data.sh`. Verified the same day: a real job went upload → SQS → EC2 → S3 → results queue → Library, and a fake MP4 failed cleanly.
+
+| Setting | Value | Why |
+|---|---|---|
+| Instance type | `t4g.large` (arm64 Graviton, 2 vCPU, 8 GB) | Graviton is cheaper than x86 and matches the arm64 image. 8 GB fits the `medium.en` model plus the in-memory `/tmp`. |
+| AMI | Amazon Linux 2023 (arm64) | Comes with the SSM agent; Docker is installed by the user data. |
+| IAM | Instance profile `transcoding-titans-ec2-worker-role` | Temporary credentials from the role; no keys on the machine. |
+| Key pair | None | No SSH. Shell access is Session Manager only. |
+| Security group | `transcoding-titans-worker-sg`: **no inbound rules**, outbound TCP 443 only | Nothing can connect in. |
+| Public IP | Yes | Needed for outbound traffic, since there's no NAT gateway. Nothing can use it to connect in. |
+| Instance metadata | IMDSv2 required, hop limit 2 | IMDSv2 blocks the old SSRF credential-theft trick. Hop limit 2 lets the Docker container reach the role's credentials. |
+| Disk | 30 GB gp3, encrypted | |
+
+**The container** (`ec2/user-data.sh`): pinned image tag (not `latest`), `--read-only` with a 4 GB `noexec` `/tmp`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit 256`, log rotation, and `--restart unless-stopped`, so it comes back after a crash or reboot. Bucket and queue URLs are environment variables, never part of the job message.
+
+**Check on it:** EC2 → the instance → **Connect → Session Manager**, then:
+
+```bash
+sudo docker ps --filter name=transcoding-titans-worker
+sudo docker logs --tail 50 transcoding-titans-worker
+```
+
+**Deploy a new worker version:**
+1. Commit, then build and push a new tag (see [ECR repository](#ecr-repository)).
+2. Change `IMAGE_URI` in `ec2/user-data.sh` to the new tag, and update the launch template's user data with it (new template version).
+3. Launch a new instance from the new version, check its logs, then terminate the old one. Running both for a few minutes is safe: jobs are idempotent.
+
+**Open items:**
+- The instance has no `Name` or `Project` tag. Add `Project = TranscodingTitans` and `Name = transcoding-titans-worker` to the launch template's resource tags.
+- Members can't read IAM roles or Session Manager status, so the role's policies haven't been checked against [App IAM roles](#app-iam-roles). The working job shows S3 and SQS access is in place.
+- Optional: `docker logout` after `docker pull` in the user data, so the ECR login token isn't left in `/root/.docker/config.json`.
+
 ## Cognito user pool
 
 Created 2026-11-14 in the console and verified (every setting read back; the login page loads). Sign-up, sign-in, password reset and MFA all happen on Cognito's **managed login** pages, so passwords never reach our code. The API is a confidential OAuth client: it runs the authorization code flow with PKCE, `state` and `nonce`, then keeps its own session.
@@ -218,9 +253,9 @@ COGNITO_DOMAIN=https://us-east-1ykihrapqj.auth.us-east-1.amazoncognito.com
 COGNITO_CLIENT_SECRET=
 ```
 
-## App IAM roles (not created yet)
+## App IAM roles
 
-Least-privilege policies for when the API and workers run on AWS.
+Least-privilege policies. **The worker role exists** (created by a teammate for the EC2 worker; members can't read it to confirm its contents). It also needs ECR pull for `transcoding-titans-worker` (`ecr:GetAuthorizationToken`, `ecr:BatchGetImage`, `ecr:GetDownloadUrlForLayer`) and the AWS managed policy `AmazonSSMManagedInstanceCore` for Session Manager. **The API role isn't needed** while the API runs on laptops with each developer's own login; it's here in case the API moves to AWS.
 
 <details>
 <summary>API role: presign uploads/downloads, check objects exist, delete job files, enqueue jobs, read worker reports</summary>
