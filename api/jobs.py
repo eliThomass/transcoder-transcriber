@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from api import db, queues, storage
 from api.auth import CurrentUser
-from api.config import MAX_UPLOAD_BYTES, RETENTION_DAYS
+from api.config import MAX_ACTIVE_JOBS, MAX_UPLOAD_BYTES, MAX_UPLOADS_PER_DAY, RETENTION_DAYS, STALE_JOB_HOURS
 from api.schemas import (CreateJobRequest, CreateUploadRequest, DownloadLink, Job, TranscodeSettings, UploadTicket,
                          WorkerJobMessage)
 
@@ -45,6 +45,23 @@ def _srt_key(transcript_key: str) -> str:
     return PurePath(transcript_key).with_suffix(".srt").as_posix()
 
 
+# 429 if the user already has MAX_ACTIVE_JOBS queued or processing.
+def _check_active_jobs(conn: sqlite3.Connection, user: sqlite3.Row) -> None:
+    active = conn.execute("SELECT COUNT(*) FROM jobs WHERE user_id = ? AND status IN ('queued', 'processing')",
+                          (user["id"],)).fetchone()[0]
+    if active >= MAX_ACTIVE_JOBS:
+        raise HTTPException(429, f"You already have {MAX_ACTIVE_JOBS} videos encoding. Wait for one to finish.")
+
+
+# 429 if the user has started MAX_UPLOADS_PER_DAY uploads in the last 24 hours.
+def _check_daily_uploads(conn: sqlite3.Connection, user: sqlite3.Row) -> None:
+    since = db.to_db(db.utcnow() - timedelta(days=1))
+    count = conn.execute("SELECT COUNT(*) FROM uploads WHERE user_id = ? AND created_at > ?",
+                         (user["id"], since)).fetchone()[0]
+    if count >= MAX_UPLOADS_PER_DAY:
+        raise HTTPException(429, f"You can upload {MAX_UPLOADS_PER_DAY} videos a day. Try again tomorrow.")
+
+
 # Step 1 of encoding: reserve an upload and return a presigned S3 POST for it.
 @router.post("/uploads", status_code=201)
 def create_upload(body: CreateUploadRequest, conn: Db, user: CurrentUser) -> UploadTicket:
@@ -53,8 +70,11 @@ def create_upload(body: CreateUploadRequest, conn: Db, user: CurrentUser) -> Upl
     upload_id = uuid4()
     key = f"uploads/{user['id']}/{upload_id}.mp4"  # server-generated; the user's filename is display-only
     with conn:
-        conn.execute("INSERT INTO uploads (id, user_id, file_name, key) VALUES (?, ?, ?, ?)",
-                     (str(upload_id), user["id"], body.file_name, key))
+        conn.execute("BEGIN IMMEDIATE")  # check and insert as one step, so parallel requests can't both slip past
+        _check_active_jobs(conn, user)
+        _check_daily_uploads(conn, user)
+        conn.execute("INSERT INTO uploads (id, user_id, file_name, key, created_at) VALUES (?, ?, ?, ?, ?)",
+                     (str(upload_id), user["id"], body.file_name, key, db.to_db(db.utcnow())))
     form = storage.upload_form(key)  # step 2: the browser posts the file straight to S3
     return UploadTicket(
         upload_id=upload_id, url=form["url"], fields=form["fields"], max_size_bytes=MAX_UPLOAD_BYTES,
@@ -74,6 +94,8 @@ def create_job(body: CreateJobRequest, conn: Db, user: CurrentUser) -> Job:
     job_id, now = uuid4(), db.utcnow()
     try:
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _check_active_jobs(conn, user)
             conn.execute(
                 """INSERT INTO jobs (id, user_id, upload_id, status, file_name, settings, transcribe, input_key,
                        created_at, updated_at, expires_at)
@@ -98,9 +120,17 @@ def create_job(body: CreateJobRequest, conn: Db, user: CurrentUser) -> Job:
     return _job_from_row(_user_job(conn, job_id, user))
 
 
-# The user's own jobs, newest first.
+# The user's own jobs, newest first. Jobs stuck past STALE_JOB_HOURS (e.g. sent to the DLQ) are marked failed.
 @router.get("/jobs")
 def list_jobs(conn: Db, user: CurrentUser) -> list[Job]:
+    now = db.utcnow()
+    with conn:
+        conn.execute(
+            """UPDATE jobs SET status = 'failed', error = ?, updated_at = ?
+               WHERE user_id = ? AND status IN ('queued', 'processing') AND created_at < ?""",
+            (queues.USER_ERRORS["encode_failed"], db.to_db(now), user["id"],
+             db.to_db(now - timedelta(hours=STALE_JOB_HOURS))),
+        )
     rows = conn.execute("SELECT * FROM jobs WHERE user_id = ? ORDER BY created_at DESC", (user["id"],))
     return [_job_from_row(row) for row in rows]
 

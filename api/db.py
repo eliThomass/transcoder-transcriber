@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS uploads (
     id TEXT PRIMARY KEY,
     user_id TEXT REFERENCES users(id),
     file_name TEXT NOT NULL,
-    key TEXT NOT NULL
+    key TEXT NOT NULL,
+    created_at TEXT  -- for the daily upload limit
 );
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
@@ -59,14 +60,15 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
-# Creates the tables, and adds the owner column to databases made before accounts existed.
+# Creates the tables, and adds columns that databases made by older versions are missing.
 def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with closing(connect()) as conn, conn:
         conn.executescript(SCHEMA)
-        for table in ("uploads", "jobs"):  # fixed names, not user input
-            if "user_id" not in {col["name"] for col in conn.execute(f"PRAGMA table_info({table})")}:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN user_id TEXT")  # old rows stay ownerless and hidden
+        # Fixed names, not user input. Old rows stay ownerless (hidden) and don't count toward limits.
+        for table, column in (("uploads", "user_id"), ("jobs", "user_id"), ("uploads", "created_at")):
+            if column not in {col["name"] for col in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
 
 # FastAPI dependency: one connection per request.

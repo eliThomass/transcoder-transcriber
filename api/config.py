@@ -24,6 +24,11 @@ CORS_ORIGINS = os.environ.get("CORS_ORIGINS", "http://localhost:5173,http://127.
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 500 * 1024 * 1024))
 RETENTION_DAYS = 7  # matches the bucket's outputs/ lifecycle rule
 
+# Per-user limits, so one account can't flood the queue or run up S3 and EC2 costs.
+MAX_ACTIVE_JOBS = int(os.environ.get("MAX_ACTIVE_JOBS", 3))  # queued or processing at once
+MAX_UPLOADS_PER_DAY = int(os.environ.get("MAX_UPLOADS_PER_DAY", 20))
+STALE_JOB_HOURS = 12  # a job still unfinished after this can't finish (2 h max video, 3 attempts)
+
 # Login: Cognito managed login (see docs/aws-resources.md). The secret must only ever live on the API.
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:5173")
 COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID", "")
